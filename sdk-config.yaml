@@ -1,0 +1,19 @@
+ModuleName: Nuxt
+ApiNamespace: threeport.io
+ApiDocs:
+  Title: Nuxt Threeport API
+  Description: API server for the Threeport Nuxt module.
+  ContactName: Maxwell
+  ContactEmail: maxwell@qleet.io
+ImageNamespace: ghcr.io/threeport
+ApiObjectGroups:
+- Name: nuxt
+  Objects:
+    - Name: NuxtDefinition
+      Versions: [v0]
+      Reconcilable: true
+      Tptctl: {Enabled: true}
+    - Name: NuxtInstance
+      Versions: [v0]
+      Reconcilable: true
+      Tptctl: {Enabled: true}

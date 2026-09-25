@@ -1,0 +1,18 @@
+# A Nuxt definition and instance created together. The pair shares a name,
+# which is what makes it a "defined instance".
+#
+#   tptctl nuxt create nuxt -c samples/nuxt.yaml
+Nuxt:
+  Name: nuxt-demo
+  # required: a Nuxt project has no canonical public image, so the module
+  # cannot deploy anything without one
+  Image: localhost:5001/nuxt-demo:v0.1.0
+  # only "prod" is special-cased, for replica count; anything else gets the
+  # development default
+  Environment: dev
+  EnvVars:
+    NUXT_PUBLIC_APP_NAME: nuxt-demo
+  # optional: encrypted at rest and delivered via a Kubernetes Secret rather
+  # than plain env - see samples/nuxt-instance.yaml for the full explanation
+  SecretEnvVars:
+    SESSION_SECRET: a-real-signing-key

@@ -1,0 +1,6 @@
+bin/
+
+# examples/nuxt-demo
+examples/nuxt-demo/node_modules/
+examples/nuxt-demo/.nuxt/
+examples/nuxt-demo/.output/

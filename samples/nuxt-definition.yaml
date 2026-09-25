@@ -1,0 +1,15 @@
+# A Nuxt definition on its own. Many instances can be deployed from one
+# definition, each in its own namespace.
+#
+#   tptctl nuxt create nuxt-definition -c samples/nuxt-definition.yaml
+NuxtDefinition:
+  Name: nuxt-demo
+  Image: localhost:5001/nuxt-demo:v0.1.0
+  Environment: prod
+  # left unset, the environment decides: 2 for prod, 1 otherwise
+  Replicas: 2
+  # arbitrary env vars passed through to the container as plain (non-secret)
+  # values. NITRO_HOST, NITRO_PORT, and NODE_ENV are set by the module itself
+  # and may not be overridden here.
+  EnvVars:
+    NUXT_PUBLIC_APP_NAME: nuxt-demo
