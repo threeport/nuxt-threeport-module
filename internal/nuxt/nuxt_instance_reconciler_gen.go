@@ -154,7 +154,8 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 			case notifications.NotificationOperationCreated:
 				if nuxtInstance.ScheduledForDeletion() != nil {
 					log.Info("nuxt instance scheduled for deletion - skipping create")
-					break
+					r.ReleaseLock(nuxtInstance, lockReleased, msg, true)
+					continue
 				}
 				// record in-progress before the custom handler so a later failure still has a start event
 				progressNote := "creating"
@@ -201,6 +202,29 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 						operationErr,
 						&log,
 					)
+					// stop requeueing once the operation has been failing for longer than the retry bound
+					if r.RecordFailure(nuxtInstance, string(notif.Operation)) {
+						giveUpMsg := event.GiveUpNote(
+							"failed to reconcile created nuxt instance object",
+							controller.DefaultMaxReconcileDuration,
+							operationErr,
+						)
+						log.Error(operationErr, giveUpMsg)
+						if recordErr := r.EventsRecorder.RecordEvent(
+							&tpapi_v0.Event{
+								Note:   util.Ptr(giveUpMsg),
+								Reason: util.Ptr(event.ReasonCreateFailed),
+								Type:   util.Ptr(event.TypeWarning),
+							},
+							nuxtInstance.GetId(),
+							nuxtInstance.GetFullyQualifiedType(),
+						); recordErr != nil {
+							log.Error(recordErr, "failed to record give-up event")
+						}
+						r.ClearFailure(nuxtInstance, string(notif.Operation))
+						r.ReleaseLock(nuxtInstance, lockReleased, msg, true)
+						continue
+					}
 					r.UnlockAndRequeue(
 						nuxtInstance,
 						requeueDelay,
@@ -209,6 +233,7 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 					)
 					continue
 				}
+				r.ClearFailure(nuxtInstance, string(notif.Operation))
 				if customRequeueDelay != 0 {
 					log.Info("create requeued for future reconciliation")
 					r.UnlockAndRequeue(
@@ -222,7 +247,8 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 			case notifications.NotificationOperationUpdated:
 				if nuxtInstance.ScheduledForDeletion() != nil {
 					log.Info("nuxt instance scheduled for deletion - skipping update")
-					break
+					r.ReleaseLock(nuxtInstance, lockReleased, msg, true)
+					continue
 				}
 				// record in-progress before the custom handler so a later failure still has a start event
 				progressNote := event.UpdateNote()
@@ -265,6 +291,29 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 						operationErr,
 						&log,
 					)
+					// stop requeueing once the operation has been failing for longer than the retry bound
+					if r.RecordFailure(nuxtInstance, string(notif.Operation)) {
+						giveUpMsg := event.GiveUpNote(
+							"failed to reconcile updated nuxt instance object",
+							controller.DefaultMaxReconcileDuration,
+							operationErr,
+						)
+						log.Error(operationErr, giveUpMsg)
+						if recordErr := r.EventsRecorder.RecordEvent(
+							&tpapi_v0.Event{
+								Note:   util.Ptr(giveUpMsg),
+								Reason: util.Ptr(event.ReasonUpdateFailed),
+								Type:   util.Ptr(event.TypeWarning),
+							},
+							nuxtInstance.GetId(),
+							nuxtInstance.GetFullyQualifiedType(),
+						); recordErr != nil {
+							log.Error(recordErr, "failed to record give-up event")
+						}
+						r.ClearFailure(nuxtInstance, string(notif.Operation))
+						r.ReleaseLock(nuxtInstance, lockReleased, msg, true)
+						continue
+					}
 					r.UnlockAndRequeue(
 						nuxtInstance,
 						requeueDelay,
@@ -273,6 +322,7 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 					)
 					continue
 				}
+				r.ClearFailure(nuxtInstance, string(notif.Operation))
 				if customRequeueDelay != 0 {
 					log.Info("update requeued for future reconciliation")
 					r.UnlockAndRequeue(
@@ -343,6 +393,29 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 						operationErr,
 						&log,
 					)
+					// stop requeueing once the operation has been failing for longer than the retry bound
+					if r.RecordFailure(nuxtInstance, string(notif.Operation)) {
+						giveUpMsg := event.GiveUpNote(
+							"failed to reconcile deleted nuxt instance object",
+							controller.DefaultMaxReconcileDuration,
+							operationErr,
+						)
+						log.Error(operationErr, giveUpMsg)
+						if recordErr := r.EventsRecorder.RecordEvent(
+							&tpapi_v0.Event{
+								Note:   util.Ptr(giveUpMsg),
+								Reason: util.Ptr(event.ReasonDeleteFailed),
+								Type:   util.Ptr(event.TypeWarning),
+							},
+							nuxtInstance.GetId(),
+							nuxtInstance.GetFullyQualifiedType(),
+						); recordErr != nil {
+							log.Error(recordErr, "failed to record give-up event")
+						}
+						r.ClearFailure(nuxtInstance, string(notif.Operation))
+						r.ReleaseLock(nuxtInstance, lockReleased, msg, true)
+						continue
+					}
 					r.UnlockAndRequeue(
 						nuxtInstance,
 						requeueDelay,
@@ -351,6 +424,7 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 					)
 					continue
 				}
+				r.ClearFailure(nuxtInstance, string(notif.Operation))
 				if customRequeueDelay != 0 {
 					log.Info("delete requeued for future reconciliation")
 					r.UnlockAndRequeue(
@@ -375,34 +449,38 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 					r.APIServer,
 					&deletedNuxtInstance,
 				)
-				if err != nil {
-					log.Error(err, "failed to update nuxt instance to mark as deleted")
-					r.UnlockAndRequeue(nuxtInstance, requeueDelay, lockReleased, msg)
-					continue
-				}
-				_, err = client_v0.DeleteNuxtInstance(
-					r.APIClient,
-					r.APIServer,
-					nuxtInstance.GetId(),
-				)
-				if err != nil {
-					if errors.Is(err, tpclient_lib.ErrDeleteInProgress) || errors.Is(err, tpclient_lib.ErrDeleteBlocked) {
-						log.Info(
-							"conflict deleting nuxt instance, requeueing",
-							"cause", err.Error(),
-						)
-						// in-progress event already recorded before the handler
-						r.UnlockAndRequeue(
-							nuxtInstance,
-							int64(30),
-							lockReleased,
-							msg,
-						)
+				if errors.Is(err, tpclient_lib.ErrObjectNotFound) {
+					log.Info("nuxt instance already deleted")
+				} else {
+					if err != nil {
+						log.Error(err, "failed to update nuxt instance to mark as deleted")
+						r.UnlockAndRequeue(nuxtInstance, requeueDelay, lockReleased, msg)
 						continue
 					}
-					log.Error(err, "failed to delete nuxt instance")
-					r.UnlockAndRequeue(nuxtInstance, requeueDelay, lockReleased, msg)
-					continue
+					_, err = client_v0.DeleteNuxtInstance(
+						r.APIClient,
+						r.APIServer,
+						nuxtInstance.GetId(),
+					)
+					if err != nil && !errors.Is(err, tpclient_lib.ErrObjectNotFound) {
+						if errors.Is(err, tpclient_lib.ErrDeleteInProgress) || errors.Is(err, tpclient_lib.ErrDeleteBlocked) {
+							log.Info(
+								"conflict deleting nuxt instance, requeueing",
+								"cause", err.Error(),
+							)
+							// in-progress event already recorded before the handler
+							r.UnlockAndRequeue(
+								nuxtInstance,
+								int64(30),
+								lockReleased,
+								msg,
+							)
+							continue
+						}
+						log.Error(err, "failed to delete nuxt instance")
+						r.UnlockAndRequeue(nuxtInstance, requeueDelay, lockReleased, msg)
+						continue
+					}
 				}
 			default:
 				log.Error(
@@ -418,8 +496,8 @@ func NuxtInstanceReconciler(r *controller.Reconciler) {
 				continue
 			}
 
-			// set the object's Reconciled field to true if not deleted
-			if notif.Operation != notifications.NotificationOperationDeleted {
+			// mark reconciled unless it is already true
+			if notif.Operation != notifications.NotificationOperationDeleted && !tpapi_lib.AlreadyReconciled(nuxtInstance) {
 				reconciledNuxtInstance := api_v0.NuxtInstance{
 					Common:         tpapi_v0.Common{ID: util.Ptr(nuxtInstance.GetId())},
 					Reconciliation: tpapi_v0.Reconciliation{Reconciled: util.Ptr(true)},

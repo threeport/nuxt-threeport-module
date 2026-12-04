@@ -4,7 +4,6 @@ package v0
 
 import (
 	"bytes"
-	"context"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
@@ -14,14 +13,12 @@ import (
 	tp_auth "github.com/threeport/threeport/pkg/auth/v0"
 	v0 "github.com/threeport/threeport/pkg/cli/v0"
 	client_lib "github.com/threeport/threeport/pkg/client/lib/v0"
+	tp_client "github.com/threeport/threeport/pkg/client/v0"
 	kube "github.com/threeport/threeport/pkg/kube/v0"
 	tp_installer "github.com/threeport/threeport/pkg/threeport-installer/v0"
 	util "github.com/threeport/threeport/pkg/util/v0"
-	errors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	unstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	dynamic "k8s.io/client-go/dynamic"
 	"net/http"
 	"os"
@@ -40,6 +37,12 @@ const (
 	tpApiCaSecretName         = "threeport-api-ca"
 	tpApiCertSecretName       = "threeport-api-client-cert"
 )
+
+// apiServerPodLabels returns the labels of the module API server's pods,
+// which the control plane's database admits.
+func apiServerPodLabels() map[string]string {
+	return map[string]string{"app.kubernetes.io/name": apiServerName}
+}
 
 // Installer contains the values needed for a module installation.
 type Installer struct {
@@ -114,13 +117,36 @@ func NewInstaller(
 
 // InstallNuxtModule installs the controller and API for the nuxt module.
 func (i *Installer) InstallNuxtModule() error {
+	// install against the control plane the API client is connected to, so a
+	// child control plane's own secrets are copied and not the default's
+	if i.ThreeportNamespace == defaultThreeportNamespace && i.ApiClient != nil && i.ApiEndpoint != "" {
+		controlPlane, err := tp_client.GetSelfControlPlaneInstance(i.ApiClient, i.ApiEndpoint)
+		if err != nil {
+			return fmt.Errorf("failed to get the control plane to install into: %w", err)
+		}
+		if controlPlane.Namespace != nil && *controlPlane.Namespace != "" {
+			i.ThreeportNamespace = *controlPlane.Namespace
+		}
+	}
+
+	// refuse a namespace another control plane owns
+	if err := tp_installer.RejectExistingModuleNamespace(
+		i.KubeClient,
+		i.ModuleNamespace,
+		i.ThreeportNamespace,
+		apiServerName,
+	); err != nil {
+		return err
+	}
+
 	// create namespace
 	var namespace = &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "v1",
 			"kind":       "Namespace",
 			"metadata": map[string]interface{}{
-				"name": i.ModuleNamespace,
+				"labels": map[string]interface{}{tp_installer.ModuleNamespaceOwnerLabel: i.ThreeportNamespace},
+				"name":   i.ModuleNamespace,
 			},
 		},
 	}
@@ -133,8 +159,22 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("failed to create/update nuxt module namespace: %w", err)
 	}
 
+	// admit this module's API server, from this namespace only, to the
+	// control plane's database: its db-init and database-migrator init
+	// containers and the API server itself connect to it directly
+	if err := tp_installer.InstallModuleDatabasePolicy(
+		i.KubeClient,
+		*i.KubeRestMapper,
+		i.ThreeportNamespace,
+		i.ModuleNamespace,
+		apiServerName,
+		apiServerPodLabels(),
+	); err != nil {
+		return fmt.Errorf("failed to install the module's database network policy: %w", err)
+	}
+
 	// copy secrets into module namespace
-	if err := copySecret(
+	if err := tp_installer.CopySecret(
 		i.KubeClient,
 		*i.KubeRestMapper,
 		"db-root-cert",
@@ -144,7 +184,7 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("failed to copy secret: %w", err)
 	}
 
-	if err := copySecret(
+	if err := tp_installer.CopySecret(
 		i.KubeClient,
 		*i.KubeRestMapper,
 		"db-threeport-cert",
@@ -154,7 +194,7 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("failed to copy secret: %w", err)
 	}
 
-	if err := copySecret(
+	if err := tp_installer.CopySecret(
 		i.KubeClient,
 		*i.KubeRestMapper,
 		"encryption-key",
@@ -164,7 +204,7 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("failed to copy secret: %w", err)
 	}
 
-	if err := copySecret(
+	if err := tp_installer.CopySecret(
 		i.KubeClient,
 		*i.KubeRestMapper,
 		"controller-config",
@@ -174,7 +214,7 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("failed to copy secret: %w", err)
 	}
 
-	if err := copySecret(
+	if err := tp_installer.CopySecret(
 		i.KubeClient,
 		*i.KubeRestMapper,
 		"api-config",
@@ -184,24 +224,18 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("failed to copy secret: %w", err)
 	}
 
-	// add secret for module API config
-	var moduleApiSecret = &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "v1",
-			"kind":       "Secret",
-			"metadata": map[string]interface{}{
-				"name":      ModuleApiConfigSecret,
-				"namespace": i.ModuleNamespace,
-			},
-			"stringData": map[string]interface{}{
-				"env": fmt.Sprintf("MODULE_API_ENDPOINT=%[1]s.%[2]s.svc.cluster.local\nMODULE_NAMESPACE=%[2]s\nTHREEPORT_AUTH_ENABLED=%[3]t\n",
-					apiServerName,
-					i.ModuleNamespace,
-					i.AuthEnabled,
-				),
-			},
-		},
+	if err := tp_installer.CopySecret(
+		i.KubeClient,
+		*i.KubeRestMapper,
+		"nats-ca-cert",
+		i.ThreeportNamespace,
+		i.ModuleNamespace,
+	); err != nil {
+		return fmt.Errorf("failed to copy secret: %w", err)
 	}
+
+	// add secret for module API config
+	moduleApiSecret := tp_installer.ModuleApiConfigSecret(i.ModuleNamespace, apiServerName, i.AuthEnabled)
 	if _, err := kube.CreateOrUpdateResource(moduleApiSecret, i.KubeClient, *i.KubeRestMapper); err != nil {
 		return fmt.Errorf("failed to create/update module API config secret: %w", err)
 	}
@@ -296,6 +330,11 @@ func (i *Installer) InstallNuxtModule() error {
 		tpAuthVolumeMounts = getTpAuthVolumeMounts()
 	}
 
+	// mount the broker CA under the volume name the controller reconcile checks
+	tpAuthVolumes = append(tpAuthVolumes, tp_installer.ModuleBrokerCAVolume())
+	tpAuthVolumeMounts = append(tpAuthVolumeMounts, tp_installer.ModuleBrokerCAVolumeMount())
+	tpAuthVolumeMounts = append(tpAuthVolumeMounts, tp_installer.ModuleBrokerCASystemVolumeMount())
+
 	// install nuxt API server deployment
 	apiArgs := []interface{}{"-auto-migrate=true"}
 	if !i.AuthEnabled {
@@ -350,6 +389,13 @@ func (i *Installer) InstallNuxtModule() error {
 		"mountPath": "/etc/threeport/db-certs",
 		"name":      "db-threeport-cert",
 	})
+	// read the control plane tier
+	controlPlaneNamespace, err := kube.GetResource("", "v1", "Namespace", "", i.ThreeportNamespace, i.KubeClient, *i.KubeRestMapper)
+	if err != nil {
+		return fmt.Errorf("failed to read control plane namespace %s: %w", i.ThreeportNamespace, err)
+	}
+	replicas := tp_installer.ComponentReplicas(controlPlaneNamespace.GetLabels()[tp_installer.LabelTier])
+
 	var nuxtApiDeploy = &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "apps/v1",
@@ -359,7 +405,7 @@ func (i *Installer) InstallNuxtModule() error {
 				"namespace": i.ModuleNamespace,
 			},
 			"spec": map[string]interface{}{
-				"replicas": 1,
+				"replicas": replicas,
 				"selector": map[string]interface{}{
 					"matchLabels": map[string]interface{}{
 						"app.kubernetes.io/name": apiServerName,
@@ -380,11 +426,26 @@ func (i *Installer) InstallNuxtModule() error {
 						},
 					},
 					"spec": map[string]interface{}{
+						"affinity": tp_installer.ComponentAntiAffinity(apiServerName),
 						"containers": []interface{}{
 							map[string]interface{}{
 								"args": apiArgs,
 								"command": []interface{}{
 									"/rest-api",
+								},
+								"env": []interface{}{
+									map[string]interface{}{
+
+										"name": "MODULE_IMAGE_NAMESPACE",
+
+										"value": i.ControlPlaneImageRepo,
+									},
+									map[string]interface{}{
+
+										"name": "MODULE_IMAGE_TAG",
+
+										"value": i.ControlPlaneImageTag,
+									},
 								},
 								"envFrom": []interface{}{
 									map[string]interface{}{
@@ -484,6 +545,11 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("failed to create/update nuxt API deployment: %w", err)
 	}
 
+	// keep one API server pod through a voluntary disruption
+	if err := tp_installer.ApplyComponentDisruptionBudget(i.KubeClient, i.KubeRestMapper, i.ModuleNamespace, apiServerName, replicas); err != nil {
+		return fmt.Errorf("failed to apply nuxt API pod disruption budget: %w", err)
+	}
+
 	// install nuxt API server service
 	// serve mtls over https when auth is enabled, plain http otherwise
 	apiServicePortName := "http"
@@ -538,7 +604,7 @@ func (i *Installer) InstallNuxtModule() error {
 				"namespace": i.ModuleNamespace,
 			},
 			"spec": map[string]interface{}{
-				"replicas": 1,
+				"replicas": replicas,
 				"selector": map[string]interface{}{
 					"matchLabels": map[string]interface{}{
 						"app.kubernetes.io/name": "threeport-nuxt-nuxt-controller",
@@ -558,6 +624,7 @@ func (i *Installer) InstallNuxtModule() error {
 						},
 					},
 					"spec": map[string]interface{}{
+						"affinity": tp_installer.ComponentAntiAffinity("threeport-nuxt-nuxt-controller"),
 						"containers": []interface{}{
 							map[string]interface{}{
 								"args": controllerArgs,
@@ -612,6 +679,11 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("failed to create/update nuxt controller deployment: %w", err)
 	}
 
+	// keep one controller pod through a voluntary disruption
+	if err := tp_installer.ApplyComponentDisruptionBudget(i.KubeClient, i.KubeRestMapper, i.ModuleNamespace, "threeport-nuxt-nuxt-controller", replicas); err != nil {
+		return fmt.Errorf("failed to apply nuxt controller pod disruption budget: %w", err)
+	}
+
 	// wait for the module API server to start serving
 	v0.Info(fmt.Sprintf("Waiting for nuxt module API to start running at %s", i.ApiEndpoint))
 	attemptsMax := 60
@@ -638,70 +710,6 @@ func (i *Installer) InstallNuxtModule() error {
 		return fmt.Errorf("timed out after %d seconds waiting for 200 response from nuxt module API: %w", attemptsMax*waitDurationSeconds, err)
 	}
 	v0.Info("Nuxt module API is running")
-
-	return nil
-}
-
-// copySecret copies a secret from one namespace to another.  The function
-// returns without error if the secret already exists in the target namespace.
-func copySecret(
-	dynamicClient dynamic.Interface,
-	restMapper meta.RESTMapper,
-	secretName string,
-	sourceNamespace string,
-	targetNamespace string,
-) error {
-	secretGVR := schema.GroupVersionResource{
-		Group:    "",
-		Resource: "secrets",
-		Version:  "v1",
-	}
-	secretGK := schema.GroupKind{
-		Group: "",
-		Kind:  "Secret",
-	}
-
-	mapping, err := restMapper.RESTMapping(secretGK, secretGVR.Version)
-	if err != nil {
-		return fmt.Errorf("failed to get RESTMapping for Secret resource: %w", err)
-	}
-
-	targetSecretResource := dynamicClient.Resource(mapping.Resource).Namespace(targetNamespace)
-	_, err = targetSecretResource.Get(context.TODO(), secretName, metav1.GetOptions{})
-	if err == nil {
-		// secret already exists, return nil
-		return nil
-	} else if !errors.IsNotFound(err) {
-		return fmt.Errorf(
-			"failed to check if Secret '%s' exists in namespace '%s': %w",
-			secretName,
-			targetNamespace,
-			err,
-		)
-	}
-
-	secretResource := dynamicClient.Resource(mapping.Resource).Namespace(sourceNamespace)
-	secret, err := secretResource.Get(context.TODO(), secretName, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf(
-			"failed to get Secret '%s' from namespace '%s': %w",
-			secretName,
-			sourceNamespace,
-			err,
-		)
-	}
-
-	secret.SetNamespace(targetNamespace)
-	secret.SetResourceVersion("")
-	secret.SetUID("")
-	secret.SetSelfLink("")
-	secret.SetCreationTimestamp(metav1.Time{})
-	secret.SetManagedFields(nil)
-
-	_, err = targetSecretResource.Create(context.TODO(), secret, metav1.CreateOptions{})
-	if err != nil {
-		return fmt.Errorf("failed to create/update Secret in namespace '%s': %w", targetNamespace, err)
-	}
 
 	return nil
 }

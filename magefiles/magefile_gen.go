@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 )
 
 const releaseArch = "amd64"
@@ -33,6 +34,22 @@ type Dev mg.Namespace
 
 // Package provides a type for methods that implement package targets.
 type Package mg.Namespace
+
+// Unit runs the unit tests across the threeport packages.
+func (Test) Unit() error {
+	if err := util.RunUnitTests(); err != nil {
+		return fmt.Errorf("failed to run unit tests: %w", err)
+	}
+	return nil
+}
+
+// Race runs go test -race on packages that contain *_race_test.go files.
+func (Test) Race() error {
+	if err := util.RunRaceTests(); err != nil {
+		return fmt.Errorf("failed to run race tests: %w", err)
+	}
+	return nil
+}
 
 // ApiBin builds the REST API binary.
 func (Build) ApiBin(arch string) error {
@@ -298,6 +315,138 @@ func (Build) DbMigratorImageRelease() error {
 	return nil
 }
 
+// TptctlBin builds the plugin binary.
+func (Build) TptctlBin(arch string) error {
+	workingDir, _, err := getBuildVals()
+	if err != nil {
+		return fmt.Errorf("failed to get working directory: %w", err)
+	}
+
+	if err := util.BuildBinaries(
+		workingDir,
+		[]string{arch},
+		[]string{"cmd/nuxt"},
+		false,
+	); err != nil {
+		return fmt.Errorf("failed to build nuxt binary: %w", err)
+	}
+
+	fmt.Printf("binary built and available at bin/%s/nuxt\n", arch)
+
+	return nil
+}
+
+// TptctlBinDev builds the plugin binary for the architcture of the machine
+// where it is built.
+func (Build) TptctlBinDev() error {
+	_, arch, err := getBuildVals()
+	if err != nil {
+		return fmt.Errorf("failed to get local CPU architecture: %w", err)
+	}
+
+	build := Build{}
+	if err := build.TptctlBin(arch); err != nil {
+		return fmt.Errorf("failed to build dev nuxt binary: %w", err)
+	}
+
+	return nil
+}
+
+// TptctlBinRelease builds the plugin binary for release architecture.
+func (Build) TptctlBinRelease() error {
+	build := Build{}
+	if err := build.TptctlBin(releaseArch); err != nil {
+		return fmt.Errorf("failed to build release nuxt binary: %w", err)
+	}
+
+	return nil
+}
+
+// pluginImagePackage packages a pre-built plugin binary into a container image.
+func (Build) pluginImagePackage(
+	workingDir string,
+	imageRepo string,
+	imageTag string,
+	arch string,
+) error {
+	if err := util.BuildImage(
+		workingDir,
+		"Dockerfile",
+		"release",
+		arch,
+		"nuxt",
+		"bin",
+		nil,
+		imageRepo,
+		"threeport-nuxt-plugin",
+		imageTag,
+		true,
+		false,
+		"",
+	); err != nil {
+		return fmt.Errorf("failed to build and push nuxt image: %w", err)
+	}
+
+	return nil
+}
+
+// PluginImage builds and pushes a plugin container image.
+func (Build) PluginImage(
+	imageRepo string,
+	imageTag string,
+	arch string,
+) error {
+	workingDir, _, err := getBuildVals()
+	if err != nil {
+		return fmt.Errorf("failed to get working directory: %w", err)
+	}
+
+	arches := util.ParseArches(arch)
+	if err := util.BuildBinaries(
+		workingDir,
+		arches,
+		[]string{"cmd/nuxt"},
+		false,
+	); err != nil {
+		return fmt.Errorf("failed to build nuxt binary: %w", err)
+	}
+
+	return Build{}.pluginImagePackage(workingDir, imageRepo, imageTag, arch)
+}
+
+// PluginImageDev builds and pushes a development plugin container image.
+func (Build) PluginImageDev() error {
+	_, arch, err := getBuildVals()
+	if err != nil {
+		return fmt.Errorf("failed to get local CPU architecture: %w", err)
+	}
+
+	build := Build{}
+	if err := build.PluginImage(
+		installer.DevImageNamespace,
+		version.GetVersion(),
+		arch,
+	); err != nil {
+		return fmt.Errorf("failed to build and push dev nuxt image: %w", err)
+	}
+
+	return nil
+}
+
+// PluginImageRelease builds and pushes a release plugin container image.
+func (Build) PluginImageRelease() error {
+	build := Build{}
+	if err := build.PluginImage(
+		installer.ReleaseImageNamespace,
+		version.GetVersion(),
+		releaseArch,
+	); err != nil {
+		return fmt.Errorf("failed to build and push release nuxt image: %w", err)
+	}
+
+	return nil
+}
+
 // NuxtControllerBin builds the nuxt-controller binary.
 func (Build) NuxtControllerBin(arch string) error {
 	workingDir, _, err := getBuildVals()
@@ -441,6 +590,10 @@ func (Build) AllBins(arch string) error {
 		return fmt.Errorf("failed to build binary: %w", err)
 	}
 
+	if err := build.TptctlBin(arch); err != nil {
+		return fmt.Errorf("failed to build binary: %w", err)
+	}
+
 	if err := build.NuxtControllerBin(arch); err != nil {
 		return fmt.Errorf("failed to build binary: %w", err)
 	}
@@ -456,6 +609,10 @@ func (Build) AllBinsDev() error {
 	}
 
 	if err := build.DbMigratorBinDev(); err != nil {
+		return fmt.Errorf("failed to build binary: %w", err)
+	}
+
+	if err := build.TptctlBinDev(); err != nil {
 		return fmt.Errorf("failed to build binary: %w", err)
 	}
 
@@ -477,6 +634,10 @@ func (Build) AllBinsRelease() error {
 		return fmt.Errorf("failed to build binary: %w", err)
 	}
 
+	if err := build.TptctlBinRelease(); err != nil {
+		return fmt.Errorf("failed to build binary: %w", err)
+	}
+
 	if err := build.NuxtControllerBinRelease(); err != nil {
 		return fmt.Errorf("failed to build binary: %w", err)
 	}
@@ -492,11 +653,19 @@ func (Build) AllBinsRelease() error {
 // stitch single-arch tags from separate runs into a multi-arch manifest list.
 // Set PARALLEL_IMAGE_BUILD >= 1 to cap packaging concurrency (e.g.
 // `PARALLEL_IMAGE_BUILD=4 mage build:allImages ghcr.io/foo v1 amd64,arm64`).
+// Set IMAGES to a comma-separated list of component binary names to build
+// only those (e.g. IMAGES=rest-api,database-migrator mage build:allImages ...).
+// All components build when IMAGES is unset, and a name that matches no
+// component is an error. package:allManifests ignores IMAGES, so run it only
+// after an unfiltered build.
 func (Build) AllImages(
 	imageRepo string,
 	imageTag string,
 	arch string,
 ) error {
+	// read the optional comma-separated component selection
+	selection := os.Getenv("IMAGES")
+
 	// pre-compile every binary for every requested arch in one go build
 	// per arch (arches run in parallel) so dependency compilation is
 	// shared across components within an arch. Each per-image task
@@ -508,10 +677,33 @@ func (Build) AllImages(
 
 	arches := util.ParseArches(arch)
 
-	packageDirs := []string{
-		"cmd/rest-api",
-		"cmd/database-migrator",
-		"cmd/nuxt-controller",
+	// reject selected names that match no component
+	if unknown := util.UnknownImages(selection, []string{
+		"rest-api",
+		"database-migrator",
+		"nuxt",
+		"nuxt-controller",
+	}); len(unknown) > 0 {
+		return fmt.Errorf("IMAGES names unknown components: %s", strings.Join(unknown, ", "))
+	}
+
+	// collect the package dirs of the selected components
+	var packageDirs []string
+	if util.ImageSelected(selection, "rest-api") {
+		packageDirs = append(packageDirs, "cmd/rest-api")
+	}
+	if util.ImageSelected(selection, "database-migrator") {
+		packageDirs = append(packageDirs, "cmd/database-migrator")
+	}
+	if util.ImageSelected(selection, "nuxt") {
+		packageDirs = append(packageDirs, "cmd/nuxt")
+	}
+	if util.ImageSelected(selection, "nuxt-controller") {
+		packageDirs = append(packageDirs, "cmd/nuxt-controller")
+	}
+	// fail when the selection lists no component
+	if len(packageDirs) == 0 {
+		return fmt.Errorf("IMAGES matched no component: %q", selection)
 	}
 
 	if err := util.BuildBinaries(
@@ -529,11 +721,21 @@ func (Build) AllImages(
 			return fn(workingDir, imageRepo, imageTag, arch)
 		}
 	}
-	tasks := []func() error{
-		wrap(build.restApiImagePackage),
-		wrap(build.dbMigratorImagePackage),
-		wrap(build.nuxtControllerImagePackage),
+	// collect the packaging tasks of the selected components
+	var tasks []func() error
+	if util.ImageSelected(selection, "rest-api") {
+		tasks = append(tasks, wrap(build.restApiImagePackage))
 	}
+	if util.ImageSelected(selection, "database-migrator") {
+		tasks = append(tasks, wrap(build.dbMigratorImagePackage))
+	}
+	if util.ImageSelected(selection, "nuxt") {
+		tasks = append(tasks, wrap(build.pluginImagePackage))
+	}
+	if util.ImageSelected(selection, "nuxt-controller") {
+		tasks = append(tasks, wrap(build.nuxtControllerImagePackage))
+	}
+
 	return util.RunParallel(parallelFromEnv(), tasks)
 }
 
@@ -559,6 +761,7 @@ func (Build) AllImagesDev() error {
 	packageDirs := []string{
 		"cmd/rest-api",
 		"cmd/database-migrator",
+		"cmd/nuxt",
 		"cmd/nuxt-controller",
 	}
 
@@ -580,6 +783,7 @@ func (Build) AllImagesDev() error {
 	tasks := []func() error{
 		wrap(build.restApiImagePackage),
 		wrap(build.dbMigratorImagePackage),
+		wrap(build.pluginImagePackage),
 		wrap(build.nuxtControllerImagePackage),
 	}
 	return util.RunParallel(parallelFromEnv(), tasks)
@@ -613,6 +817,7 @@ func (Package) AllManifests(
 	images := []string{
 		"threeport-nuxt-rest-api",
 		"threeport-nuxt-database-migrator",
+		"threeport-nuxt-plugin",
 		"threeport-nuxt-nuxt-controller",
 	}
 
@@ -738,14 +943,22 @@ func (Install) Plugin() error {
 }
 
 // GenerateSwaggerDocs generates the API server swagger documentation served by the API.
+//
+// It runs swag through 'go tool', so the version is the one this module's
+// go.mod pins rather than whichever swag is on the PATH, and the docs come
+// out the same on every machine.
 func (Dev) GenerateSwaggerDocs() error {
 	docsDestination := "pkg/api-server/v0/docs"
 	swagCmd := exec.Command(
+		"go",
+		"tool",
 		"swag",
 		"init",
 		"--dir",
-		"cmd/rest-api,pkg/api,pkg/api-server/v0",
+		"cmd/rest-api,pkg/api-server/v0",
 		"--parseDependency",
+		"--propertyStrategy",
+		"pascalcase",
 		"--generalInfo",
 		"main_gen.go",
 		"--output",
@@ -754,6 +967,10 @@ func (Dev) GenerateSwaggerDocs() error {
 
 	output, err := swagCmd.CombinedOutput()
 	if err != nil {
+		// a module made before swag was run as a go tool does not declare it
+		if strings.Contains(string(output), "no such tool \"swag\"") {
+			return fmt.Errorf("swag is not a tool of this module - add it with 'go get -tool github.com/swaggo/swag/cmd/swag@v1.16.6': %w", err)
+		}
 		return fmt.Errorf("API docs generation failed with output '%s': %w", output, err)
 	}
 

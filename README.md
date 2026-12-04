@@ -292,6 +292,18 @@ go build ./...
 mage build:plugin                            # build the tptctl plugin
 ```
 
+**Keep the SDK version in step with `go.mod`.** The generated installer and
+reconcilers call into `github.com/threeport/threeport`, so run `threeport-sdk`
+at the same version as that module's pin in `go.mod` (build it from
+`github.com/threeport/threeport/cmd/sdk@<version>`), then `go mod tidy`.
+
+**Install target.** `tptctl nuxt install` installs into the control plane the
+current `tptctl` context points at. The installer asks that control plane for
+its namespace and copies its secrets from there, rather than assuming the
+default `threeport-control-plane` namespace. There is no
+`--control-plane-namespace` flag: make the target control plane current before
+installing.
+
 **Adding a field to an existing API object needs a hand-written migration.**
 `threeport-sdk gen` only regenerates `cmd/database-migrator/migrations/000001_init.go`
 if it doesn't already exist, and that migration's `createMissingTables` skips

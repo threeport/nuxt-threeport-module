@@ -6,24 +6,23 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"flag"
-	"fmt"
 	validator "github.com/go-playground/validator/v10"
 	godotenv "github.com/joho/godotenv"
 	echo "github.com/labstack/echo/v4"
 	middleware "github.com/labstack/echo/v4/middleware"
-	natsgo "github.com/nats-io/nats.go"
+	echoswagger "github.com/swaggo/echo-swagger"
 	util "github.com/threeport/nuxt-threeport-module/cmd/rest-api/util"
 	version "github.com/threeport/nuxt-threeport-module/internal/version"
 	apiserver_v0 "github.com/threeport/nuxt-threeport-module/pkg/api-server/v0"
 	database "github.com/threeport/nuxt-threeport-module/pkg/api-server/v0/database"
+	_ "github.com/threeport/nuxt-threeport-module/pkg/api-server/v0/docs"
 	handlers_v0 "github.com/threeport/nuxt-threeport-module/pkg/api-server/v0/handlers"
 	routes_v0 "github.com/threeport/nuxt-threeport-module/pkg/api-server/v0/routes"
 	versions_v0 "github.com/threeport/nuxt-threeport-module/pkg/api-server/v0/versions"
 	tp_apiserver_lib "github.com/threeport/threeport/pkg/api-server/lib/v0"
-	_ "github.com/threeport/threeport/pkg/api-server/v0/docs"
-	tp_routes "github.com/threeport/threeport/pkg/api-server/v0/routes"
 	client_lib "github.com/threeport/threeport/pkg/client/lib/v0"
 	tp_log "github.com/threeport/threeport/pkg/log/v0"
+	messagebroker "github.com/threeport/threeport/pkg/messagebroker/v0"
 	zap "go.uber.org/zap"
 	stdlog "log"
 	"net/http"
@@ -168,22 +167,27 @@ func main() {
 		e.Logger.Fatalf("failed to register module: %v", err)
 	}
 
-	// nats connection
-	natsConn := fmt.Sprintf(
-		"nats://%s:%s@%s:%s",
-		os.Getenv("NATS_USER"),
-		os.Getenv("NATS_PASSWORD"),
-		os.Getenv("NATS_HOST"),
-		os.Getenv("NATS_PORT"),
-	)
-	nc, err := natsgo.Connect(natsConn)
+	// nats connection, over TLS with the API server's credentials, which go
+	// apart from the URL so they never reach a log line
+	nc, err := messagebroker.Connect(messagebroker.Config{
+		CAFile:   os.Getenv("NATS_CA_FILE"),
+		Host:     os.Getenv("NATS_HOST"),
+		Password: os.Getenv("NATS_PASSWORD"),
+		Port:     os.Getenv("NATS_PORT"),
+		User:     os.Getenv("NATS_USER"),
+	})
 	if err != nil {
 		e.Logger.Fatalf("failed to establish nats connection: %v", err)
 	}
 	defer nc.Close()
 
-	// jetstream context
-	js, err := util.InitJetStream(nc)
+	// jetstream context, with the streams replicated across the broker's
+	// servers
+	natsReplicas, err := messagebroker.ParseReplicas(os.Getenv("NATS_REPLICAS"))
+	if err != nil {
+		e.Logger.Fatalf("failed to read the message broker's replicas: %v", err)
+	}
+	js, err := util.InitJetStream(nc, natsReplicas)
 	if err != nil {
 		e.Logger.Fatalf("failed to initialize nats jet stream: %v", err)
 	}
@@ -194,7 +198,7 @@ func main() {
 	h_v0.Handler.PaginationMode = tp_apiserver_lib.PaginationMode(paginationMode)
 
 	// routes
-	tp_routes.SwaggerRoutes(e)
+	e.GET(apiserver_v0.SwaggerPath+"/*", echoswagger.WrapHandler)
 	util.VersionRoute(e)
 
 	// v0
@@ -262,6 +266,13 @@ func main() {
 func configureHealthCheckEndpoint() {
 	// set up health check endpoint
 	http.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	})
+
+	// liveness only asks whether the process still answers, so a
+	// database or NATS outage does not restart every replica
+	http.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))
 	})

@@ -96,6 +96,17 @@ func (n *NuxtDefinition) RelationshipTaggedForeignKeys() []api.RelationshipTagge
 	}}
 }
 
+// OwnKubernetesWorkloadDefinition returns the owner reference for this object's KubernetesWorkloadDefinitionID field.
+func (n *NuxtDefinition) OwnKubernetesWorkloadDefinition() *api.OwnerRef {
+	objectType := n.GetFullyQualifiedType()
+	field := "KubernetesWorkloadDefinitionID"
+	return &api.OwnerRef{
+		Field: &field,
+		ID:    n.ID,
+		Type:  &objectType,
+	}
+}
+
 // AssociationTypes returns the fully-qualified type names of children referenced via has-many association slices on NuxtDefinition.
 func (n *NuxtDefinition) AssociationTypes() []string {
 	return []string{new(NuxtInstance).GetFullyQualifiedType()}
@@ -179,6 +190,17 @@ func (n *NuxtInstance) RelationshipTaggedForeignKeys() []api.RelationshipTaggedF
 		ObjectType:   new(api.KubernetesWorkloadInstance).GetFullyQualifiedType(),
 		Relationship: api.RelationshipOwns,
 	}}
+}
+
+// OwnKubernetesWorkloadInstance returns the owner reference for this object's KubernetesWorkloadInstanceID field.
+func (n *NuxtInstance) OwnKubernetesWorkloadInstance() *api.OwnerRef {
+	objectType := n.GetFullyQualifiedType()
+	field := "KubernetesWorkloadInstanceID"
+	return &api.OwnerRef{
+		Field: &field,
+		ID:    n.ID,
+		Type:  &objectType,
+	}
 }
 
 // EncryptedFields returns the encrypt-tagged fields on NuxtInstance.
