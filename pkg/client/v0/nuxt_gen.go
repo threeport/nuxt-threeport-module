@@ -12,6 +12,7 @@ import (
 	tpclient_lib "github.com/threeport/threeport/pkg/client/lib/v0"
 	tputil "github.com/threeport/threeport/pkg/util/v0"
 	"net/http"
+	neturl "net/url"
 )
 
 // GetNuxtDefinitions fetches all nuxt definitions.
@@ -25,7 +26,7 @@ func GetNuxtDefinitions(apiClient *http.Client, apiAddr string) (*[]v0.NuxtDefin
 	for !allPagesReceived {
 		url := fmt.Sprintf("%s%s", apiAddr, v0.PathNuxtDefinitions)
 		if queryId != "" {
-			url = fmt.Sprintf("%s%s?queryid=%s&cursor=%d", apiAddr, v0.PathNuxtDefinitions, queryId, nextCursor)
+			url = fmt.Sprintf("%s%s?queryid=%s&cursor=%d", apiAddr, v0.PathNuxtDefinitions, neturl.QueryEscape(queryId), nextCursor)
 		}
 
 		response, err := tpclient_lib.GetResponse(
@@ -134,7 +135,7 @@ func GetNuxtDefinitionByName(apiClient *http.Client, apiAddr, name string) (*v0.
 
 	response, err := tpclient_lib.GetResponse(
 		apiClient,
-		fmt.Sprintf("%s%s?name=%s", apiAddr, v0.PathNuxtDefinitions, name),
+		fmt.Sprintf("%s%s?name=%s", apiAddr, v0.PathNuxtDefinitions, neturl.QueryEscape(name)),
 		http.MethodGet,
 		new(bytes.Buffer),
 		map[string]string{},
@@ -342,7 +343,7 @@ func GetNuxtInstances(apiClient *http.Client, apiAddr string) (*[]v0.NuxtInstanc
 	for !allPagesReceived {
 		url := fmt.Sprintf("%s%s", apiAddr, v0.PathNuxtInstances)
 		if queryId != "" {
-			url = fmt.Sprintf("%s%s?queryid=%s&cursor=%d", apiAddr, v0.PathNuxtInstances, queryId, nextCursor)
+			url = fmt.Sprintf("%s%s?queryid=%s&cursor=%d", apiAddr, v0.PathNuxtInstances, neturl.QueryEscape(queryId), nextCursor)
 		}
 
 		response, err := tpclient_lib.GetResponse(
@@ -451,7 +452,7 @@ func GetNuxtInstanceByName(apiClient *http.Client, apiAddr, name string) (*v0.Nu
 
 	response, err := tpclient_lib.GetResponse(
 		apiClient,
-		fmt.Sprintf("%s%s?name=%s", apiAddr, v0.PathNuxtInstances, name),
+		fmt.Sprintf("%s%s?name=%s", apiAddr, v0.PathNuxtInstances, neturl.QueryEscape(name)),
 		http.MethodGet,
 		new(bytes.Buffer),
 		map[string]string{},

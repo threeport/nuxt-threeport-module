@@ -10,6 +10,7 @@ import (
 	api_v0 "github.com/threeport/nuxt-threeport-module/pkg/api/v0"
 	tpapiserver_lib "github.com/threeport/threeport/pkg/api-server/lib/v0"
 	tphandlers_v0 "github.com/threeport/threeport/pkg/api-server/v0/handlers"
+	tpapi_v0_lib "github.com/threeport/threeport/pkg/api/lib/v0"
 	tpapi_v0 "github.com/threeport/threeport/pkg/api/v0"
 	notifications "github.com/threeport/threeport/pkg/notifications/v0"
 	tputil_v0 "github.com/threeport/threeport/pkg/util/v0"
@@ -251,12 +252,16 @@ func (h Handler) GetNuxtDefinitions(c echo.Context) error {
 // @Produce json
 // @Param id path int true "ID"
 // @Success 200 {object} v0.Response "OK"
+// @Failure 400 {object} v0.Response "Bad Request"
 // @Failure 404 {object} v0.Response "Not Found"
 // @Failure 500 {object} v0.Response "Internal Server Error"
 // @Router /threeport-io/v0/nuxt-definitions/{id} [GET]
 func (h Handler) GetNuxtDefinition(c echo.Context) error {
 	fullyQualifiedType := new(api_v0.NuxtDefinition).GetFullyQualifiedType()
-	nuxtDefinitionID := c.Param("id")
+	nuxtDefinitionID, err := tpapiserver_lib.ParseObjectID(c)
+	if err != nil {
+		return tpapiserver_lib.ResponseStatus400(c, nil, err, fullyQualifiedType)
+	}
 	var nuxtDefinition api_v0.NuxtDefinition
 	if result := h.Handler.RequestDB(c).
 		First(&nuxtDefinition, nuxtDefinitionID); result.Error != nil {
@@ -300,7 +305,10 @@ func (h Handler) GetNuxtDefinition(c echo.Context) error {
 func (h Handler) UpdateNuxtDefinition(c echo.Context) error {
 	objectType := api_v0.ObjectTypeNuxtDefinition
 	fullyQualifiedType := new(api_v0.NuxtDefinition).GetFullyQualifiedType()
-	nuxtDefinitionID := c.Param("id")
+	nuxtDefinitionID, err := tpapiserver_lib.ParseObjectID(c)
+	if err != nil {
+		return tpapiserver_lib.ResponseStatus400(c, nil, err, fullyQualifiedType)
+	}
 	var existingNuxtDefinition api_v0.NuxtDefinition
 	if result := h.Handler.RequestDB(c).First(&existingNuxtDefinition, nuxtDefinitionID); result.Error != nil {
 		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
@@ -323,9 +331,8 @@ func (h Handler) UpdateNuxtDefinition(c echo.Context) error {
 		return tpapiserver_lib.ResponseStatusBindErr(c, nil, err, fullyQualifiedType)
 	}
 
-	// snapshot reconciliation state before update so the notify block
-	// can skip publishing when the update did not touch any state marker
-	prevReconciliation := existingNuxtDefinition.Reconciliation
+	// snapshot the loaded row before this update.
+	prevNuxtDefinition := tpapi_v0_lib.NotifySnapshot(existingNuxtDefinition)
 
 	// update object in database
 	if result := h.Handler.Write(c, func(db *gorm.DB) *gorm.DB {
@@ -348,9 +355,13 @@ func (h Handler) UpdateNuxtDefinition(c echo.Context) error {
 		)
 	}
 
-	// notify controller if reconciliation is required and the update is notifiable
-	if existingNuxtDefinition.Reconciled != nil && !*existingNuxtDefinition.Reconciled &&
-		tpapi_v0.ReconciliationUpdateNotifiable(prevReconciliation, existingNuxtDefinition.Reconciliation) {
+	// notify controller if the update is notifiable
+	notify, changed := tpapi_v0_lib.ObjectUpdateNotifiable(prevNuxtDefinition, existingNuxtDefinition)
+	// log other fields changed when reconciled becomes true
+	if len(changed) > 0 {
+		h.Handler.Logger.Warn("reconciled became true with other fields changed", zap.Strings("fields", changed))
+	}
+	if notify {
 		notifPayload, err := existingNuxtDefinition.NotificationPayload(
 			notifications.NotificationOperationUpdated,
 			false,
@@ -397,7 +408,10 @@ func (h Handler) UpdateNuxtDefinition(c echo.Context) error {
 func (h Handler) ReplaceNuxtDefinition(c echo.Context) error {
 	objectType := api_v0.ObjectTypeNuxtDefinition
 	fullyQualifiedType := new(api_v0.NuxtDefinition).GetFullyQualifiedType()
-	nuxtDefinitionID := c.Param("id")
+	nuxtDefinitionID, err := tpapiserver_lib.ParseObjectID(c)
+	if err != nil {
+		return tpapiserver_lib.ResponseStatus400(c, nil, err, fullyQualifiedType)
+	}
 	var existingNuxtDefinition api_v0.NuxtDefinition
 	if result := h.Handler.RequestDB(c).First(&existingNuxtDefinition, nuxtDefinitionID); result.Error != nil {
 		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
@@ -426,9 +440,8 @@ func (h Handler) ReplaceNuxtDefinition(c echo.Context) error {
 		return tpapiserver_lib.ResponseStatusErr(id, c, nil, errors.New(err.Error()), fullyQualifiedType)
 	}
 
-	// snapshot reconciliation state before replace so the notify block
-	// can skip publishing when the replace did not touch any state marker
-	prevReconciliation := existingNuxtDefinition.Reconciliation
+	// snapshot the loaded row before this replace.
+	prevNuxtDefinition := tpapi_v0_lib.NotifySnapshot(existingNuxtDefinition)
 
 	// persist provided data
 	updatedNuxtDefinition.ID = existingNuxtDefinition.ID
@@ -461,9 +474,13 @@ func (h Handler) ReplaceNuxtDefinition(c echo.Context) error {
 		return tpapiserver_lib.ResponseStatus500(c, nil, result.Error, fullyQualifiedType)
 	}
 
-	// notify controller if reconciliation is required and the update is notifiable
-	if existingNuxtDefinition.Reconciled != nil && !*existingNuxtDefinition.Reconciled &&
-		tpapi_v0.ReconciliationUpdateNotifiable(prevReconciliation, existingNuxtDefinition.Reconciliation) {
+	// notify controller if the update is notifiable
+	notify, changed := tpapi_v0_lib.ObjectUpdateNotifiable(prevNuxtDefinition, existingNuxtDefinition)
+	// log other fields changed when reconciled becomes true
+	if len(changed) > 0 {
+		h.Handler.Logger.Warn("reconciled became true with other fields changed", zap.Strings("fields", changed))
+	}
+	if notify {
 		notifPayload, err := existingNuxtDefinition.NotificationPayload(
 			notifications.NotificationOperationUpdated,
 			false,
@@ -496,13 +513,17 @@ func (h Handler) ReplaceNuxtDefinition(c echo.Context) error {
 // @Produce json
 // @Param id path int true "ID"
 // @Success 200 {object} v0.Response "OK"
+// @Failure 400 {object} v0.Response "Bad Request"
 // @Failure 404 {object} v0.Response "Not Found"
 // @Failure 409 {object} v0.Response "Conflict"
 // @Failure 500 {object} v0.Response "Internal Server Error"
 // @Router /threeport-io/v0/nuxt-definitions/{id} [DELETE]
 func (h Handler) DeleteNuxtDefinition(c echo.Context) error {
 	fullyQualifiedType := new(api_v0.NuxtDefinition).GetFullyQualifiedType()
-	nuxtDefinitionID := c.Param("id")
+	nuxtDefinitionID, err := tpapiserver_lib.ParseObjectID(c)
+	if err != nil {
+		return tpapiserver_lib.ResponseStatus400(c, nil, err, fullyQualifiedType)
+	}
 	var nuxtDefinition api_v0.NuxtDefinition
 	if result := h.Handler.RequestDB(c).Preload("NuxtInstances").First(&nuxtDefinition, nuxtDefinitionID); result.Error != nil {
 		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
@@ -534,6 +555,14 @@ func (h Handler) DeleteNuxtDefinition(c echo.Context) error {
 	// if scheduled and reconciled, delete object from DB
 	// if scheduled but not reconciled, return 409 (controller is working on it)
 	if nuxtDefinition.DeletionScheduled == nil {
+		// refuse a delete the object itself refuses, such as a protected one
+		if refuseErr := tpapi_v0.CheckDeleteRefused(h.Handler.RequestDB(c), &nuxtDefinition); refuseErr != nil {
+			var refusedErr *tpapi_v0.DeleteRefusedError
+			if errors.As(refuseErr, &refusedErr) {
+				return tpapiserver_lib.ResponseStatus409(c, nil, refusedErr, fullyQualifiedType)
+			}
+			return tpapiserver_lib.ResponseStatus500(c, nil, refuseErr, fullyQualifiedType)
+		}
 		// schedule for deletion
 		reconciled := false
 		timestamp := time.Now().UTC()
@@ -849,12 +878,16 @@ func (h Handler) GetNuxtInstances(c echo.Context) error {
 // @Produce json
 // @Param id path int true "ID"
 // @Success 200 {object} v0.Response "OK"
+// @Failure 400 {object} v0.Response "Bad Request"
 // @Failure 404 {object} v0.Response "Not Found"
 // @Failure 500 {object} v0.Response "Internal Server Error"
 // @Router /threeport-io/v0/nuxt-instances/{id} [GET]
 func (h Handler) GetNuxtInstance(c echo.Context) error {
 	fullyQualifiedType := new(api_v0.NuxtInstance).GetFullyQualifiedType()
-	nuxtInstanceID := c.Param("id")
+	nuxtInstanceID, err := tpapiserver_lib.ParseObjectID(c)
+	if err != nil {
+		return tpapiserver_lib.ResponseStatus400(c, nil, err, fullyQualifiedType)
+	}
 	var nuxtInstance api_v0.NuxtInstance
 	if result := h.Handler.RequestDB(c).
 		First(&nuxtInstance, nuxtInstanceID); result.Error != nil {
@@ -898,7 +931,10 @@ func (h Handler) GetNuxtInstance(c echo.Context) error {
 func (h Handler) UpdateNuxtInstance(c echo.Context) error {
 	objectType := api_v0.ObjectTypeNuxtInstance
 	fullyQualifiedType := new(api_v0.NuxtInstance).GetFullyQualifiedType()
-	nuxtInstanceID := c.Param("id")
+	nuxtInstanceID, err := tpapiserver_lib.ParseObjectID(c)
+	if err != nil {
+		return tpapiserver_lib.ResponseStatus400(c, nil, err, fullyQualifiedType)
+	}
 	var existingNuxtInstance api_v0.NuxtInstance
 	if result := h.Handler.RequestDB(c).First(&existingNuxtInstance, nuxtInstanceID); result.Error != nil {
 		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
@@ -921,9 +957,8 @@ func (h Handler) UpdateNuxtInstance(c echo.Context) error {
 		return tpapiserver_lib.ResponseStatusBindErr(c, nil, err, fullyQualifiedType)
 	}
 
-	// snapshot reconciliation state before update so the notify block
-	// can skip publishing when the update did not touch any state marker
-	prevReconciliation := existingNuxtInstance.Reconciliation
+	// snapshot the loaded row before this update.
+	prevNuxtInstance := tpapi_v0_lib.NotifySnapshot(existingNuxtInstance)
 
 	// update object in database
 	if result := h.Handler.Write(c, func(db *gorm.DB) *gorm.DB {
@@ -946,9 +981,13 @@ func (h Handler) UpdateNuxtInstance(c echo.Context) error {
 		)
 	}
 
-	// notify controller if reconciliation is required and the update is notifiable
-	if existingNuxtInstance.Reconciled != nil && !*existingNuxtInstance.Reconciled &&
-		tpapi_v0.ReconciliationUpdateNotifiable(prevReconciliation, existingNuxtInstance.Reconciliation) {
+	// notify controller if the update is notifiable
+	notify, changed := tpapi_v0_lib.ObjectUpdateNotifiable(prevNuxtInstance, existingNuxtInstance)
+	// log other fields changed when reconciled becomes true
+	if len(changed) > 0 {
+		h.Handler.Logger.Warn("reconciled became true with other fields changed", zap.Strings("fields", changed))
+	}
+	if notify {
 		notifPayload, err := existingNuxtInstance.NotificationPayload(
 			notifications.NotificationOperationUpdated,
 			false,
@@ -995,7 +1034,10 @@ func (h Handler) UpdateNuxtInstance(c echo.Context) error {
 func (h Handler) ReplaceNuxtInstance(c echo.Context) error {
 	objectType := api_v0.ObjectTypeNuxtInstance
 	fullyQualifiedType := new(api_v0.NuxtInstance).GetFullyQualifiedType()
-	nuxtInstanceID := c.Param("id")
+	nuxtInstanceID, err := tpapiserver_lib.ParseObjectID(c)
+	if err != nil {
+		return tpapiserver_lib.ResponseStatus400(c, nil, err, fullyQualifiedType)
+	}
 	var existingNuxtInstance api_v0.NuxtInstance
 	if result := h.Handler.RequestDB(c).First(&existingNuxtInstance, nuxtInstanceID); result.Error != nil {
 		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
@@ -1024,9 +1066,8 @@ func (h Handler) ReplaceNuxtInstance(c echo.Context) error {
 		return tpapiserver_lib.ResponseStatusErr(id, c, nil, errors.New(err.Error()), fullyQualifiedType)
 	}
 
-	// snapshot reconciliation state before replace so the notify block
-	// can skip publishing when the replace did not touch any state marker
-	prevReconciliation := existingNuxtInstance.Reconciliation
+	// snapshot the loaded row before this replace.
+	prevNuxtInstance := tpapi_v0_lib.NotifySnapshot(existingNuxtInstance)
 
 	// persist provided data
 	updatedNuxtInstance.ID = existingNuxtInstance.ID
@@ -1059,9 +1100,13 @@ func (h Handler) ReplaceNuxtInstance(c echo.Context) error {
 		return tpapiserver_lib.ResponseStatus500(c, nil, result.Error, fullyQualifiedType)
 	}
 
-	// notify controller if reconciliation is required and the update is notifiable
-	if existingNuxtInstance.Reconciled != nil && !*existingNuxtInstance.Reconciled &&
-		tpapi_v0.ReconciliationUpdateNotifiable(prevReconciliation, existingNuxtInstance.Reconciliation) {
+	// notify controller if the update is notifiable
+	notify, changed := tpapi_v0_lib.ObjectUpdateNotifiable(prevNuxtInstance, existingNuxtInstance)
+	// log other fields changed when reconciled becomes true
+	if len(changed) > 0 {
+		h.Handler.Logger.Warn("reconciled became true with other fields changed", zap.Strings("fields", changed))
+	}
+	if notify {
 		notifPayload, err := existingNuxtInstance.NotificationPayload(
 			notifications.NotificationOperationUpdated,
 			false,
@@ -1094,13 +1139,17 @@ func (h Handler) ReplaceNuxtInstance(c echo.Context) error {
 // @Produce json
 // @Param id path int true "ID"
 // @Success 200 {object} v0.Response "OK"
+// @Failure 400 {object} v0.Response "Bad Request"
 // @Failure 404 {object} v0.Response "Not Found"
 // @Failure 409 {object} v0.Response "Conflict"
 // @Failure 500 {object} v0.Response "Internal Server Error"
 // @Router /threeport-io/v0/nuxt-instances/{id} [DELETE]
 func (h Handler) DeleteNuxtInstance(c echo.Context) error {
 	fullyQualifiedType := new(api_v0.NuxtInstance).GetFullyQualifiedType()
-	nuxtInstanceID := c.Param("id")
+	nuxtInstanceID, err := tpapiserver_lib.ParseObjectID(c)
+	if err != nil {
+		return tpapiserver_lib.ResponseStatus400(c, nil, err, fullyQualifiedType)
+	}
 	var nuxtInstance api_v0.NuxtInstance
 	if result := h.Handler.RequestDB(c).First(&nuxtInstance, nuxtInstanceID); result.Error != nil {
 		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
@@ -1126,6 +1175,14 @@ func (h Handler) DeleteNuxtInstance(c echo.Context) error {
 	// if scheduled and reconciled, delete object from DB
 	// if scheduled but not reconciled, return 409 (controller is working on it)
 	if nuxtInstance.DeletionScheduled == nil {
+		// refuse a delete the object itself refuses, such as a protected one
+		if refuseErr := tpapi_v0.CheckDeleteRefused(h.Handler.RequestDB(c), &nuxtInstance); refuseErr != nil {
+			var refusedErr *tpapi_v0.DeleteRefusedError
+			if errors.As(refuseErr, &refusedErr) {
+				return tpapiserver_lib.ResponseStatus409(c, nil, refusedErr, fullyQualifiedType)
+			}
+			return tpapiserver_lib.ResponseStatus500(c, nil, refuseErr, fullyQualifiedType)
+		}
 		// schedule for deletion
 		reconciled := false
 		timestamp := time.Now().UTC()

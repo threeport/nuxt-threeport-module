@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"flag"
 	"fmt"
 	godotenv "github.com/joho/godotenv"
@@ -13,6 +14,7 @@ import (
 	database "github.com/threeport/nuxt-threeport-module/pkg/api-server/v0/database"
 	installer "github.com/threeport/nuxt-threeport-module/pkg/installer/v0"
 	cli "github.com/threeport/threeport/pkg/cli/v0"
+	migrator "github.com/threeport/threeport/pkg/database-migrator/v0"
 	log "github.com/threeport/threeport/pkg/log/v0"
 	zap "go.uber.org/zap"
 	postgres "gorm.io/driver/postgres"
@@ -46,6 +48,12 @@ func main() {
 	}
 
 	args := flag.Args()
+
+	// a command is required before it can be read
+	if len(args) == 0 {
+		returnErr("", fmt.Errorf("no command provided"))
+	}
+
 	command := args[0]
 	arguments := []string{}
 	if len(args) > 1 {
@@ -118,13 +126,86 @@ func migrateDb(
 	// run migrations
 	ctx := context.WithValue(context.TODO(), "gormdb", gormdb)
 	goose.SetTableName("threeport_nuxt_goose_db_version")
-	if err := goose.RunContext(ctx, command, db, ".", arguments...); err != nil {
+	// a plain 'up' applies the pending migrations so that a failed one is
+	// rolled back rather than left part way; any other goose command runs as is,
+	// under the migration lock when it changes the schema
+	if command == "up" && len(arguments) == 0 {
+		if err := upWithRollback(ctx, db, logger); err != nil {
+			returnErr("failed to migrate database schema", err)
+		}
+	} else if err := runGooseCommand(ctx, db, logger, command, arguments); err != nil {
 		returnErr(fmt.Sprintf("goose %s command failed", command), err)
 	}
 
 	logger.Info("database schema successfully migrated")
 
 	return nil
+}
+
+// upWithRollback applies every pending migration.  A migration that fails is
+// rolled back along with the ones applied before it in the same run, and the
+// failure is recorded so the migrator does not try again until an operator
+// clears it.
+func upWithRollback(ctx context.Context, db *sql.DB, logger zap.Logger) error {
+	steps, err := migrator.RegisteredGooseSteps(db)
+	if err != nil {
+		return err
+	}
+	record, err := migrator.NewTableFailureRecord(ctx, db, "threeport_nuxt_goose_db_version_failure")
+	if err != nil {
+		return err
+	}
+	// in a pod, a plain 'up' is the API server's init container
+	lock, err := migrationLock(ctx, db, migrator.InPod())
+	if err != nil {
+		return err
+	}
+
+	opts := migrator.Options{
+		Lock: lock,
+		Logf: func(format string, args ...interface{}) {
+			logger.Info(fmt.Sprintf(format, args...))
+		},
+	}
+
+	return migrator.Up(ctx, steps, record, opts)
+}
+
+// runGooseCommand runs a goose command other than a plain 'up'.  One that
+// changes the schema holds the migration lock while it runs, so an operator
+// rolling back by hand cannot run beside an API server pod's migrator applying
+// migrations.  It gets no backup or rollback, which a plain 'up' alone has.
+func runGooseCommand(ctx context.Context, db *sql.DB, logger zap.Logger, command string, arguments []string) error {
+	run := func() error {
+		return goose.RunContext(ctx, command, db, ".", arguments...)
+	}
+	if command == "status" {
+		return run()
+	}
+
+	// run by hand, so it holds the lock under a name of its own
+	lock, err := migrationLock(ctx, db, false)
+	if err != nil {
+		return err
+	}
+
+	return migrator.WithLock(ctx, lock, func(format string, args ...interface{}) {
+		logger.Info(fmt.Sprintf(format, args...))
+	}, run)
+}
+
+// migrationLock returns the lock every migrator of this database takes before
+// changing its schema.  The API server's pods start together, and only one may
+// migrate at a time.  An init container holds it under its pod's name, which
+// one restarted in the same pod keeps; any other run holds it under a name of
+// its own, so two on one machine do not share it.
+func migrationLock(ctx context.Context, db *sql.DB, initContainer bool) (*migrator.TableLock, error) {
+	holder, err := migrator.LockHolder(initContainer)
+	if err != nil {
+		return nil, err
+	}
+
+	return migrator.NewTableLock(ctx, db, "threeport_nuxt_goose_db_version_lock", holder)
 }
 
 // initializeDb creates the database and user using root database user.
@@ -191,7 +272,7 @@ func returnErr(msg string, err error) {
 // usage prints the usage info for database-migrator
 func usage() {
 	args := validArgs()
-	fmt.Printf("database-migrator initializes and manages the database schema for the Threeport API\n\nusage: database-migrator [-env-file /path/to/environment_file] <arguments>\n\nvalid arguments: %s\n\nexamples:\n\tInitialize the database by creating database and user:\n\tdatabase-migrator -env-file=/etc/threeport/env initialize\n\n\tRun database migrations to apply database schema:\n\tdatabase-migrator -env-file=/etc/threeport/env up\n}\\n", args)
+	fmt.Printf("database-migrator initializes and manages the database schema for the Threeport API\n\nusage: database-migrator [-env-file /path/to/environment_file] <arguments>\n\nvalid arguments: %s\n\nexamples:\n\tInitialize the database by creating database and user:\n\tdatabase-migrator -env-file=/etc/threeport/env initialize\n\n\tRun database migrations to apply database schema:\n\tdatabase-migrator -env-file=/etc/threeport/env up\n", args)
 }
 
 // validArgs returns all valid arguments to database-migrator

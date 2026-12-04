@@ -13,11 +13,18 @@ import (
 	tp_util "github.com/threeport/threeport/pkg/util/v0"
 	"log"
 	"net/http"
+	"os"
 )
 
 const (
 	moduleName = "threeport.io/nuxt-module-api"
 )
+
+// SwaggerPath is where the module API server serves its swagger docs, and
+// the route the core Threeport API proxies to it, so a client reaches them
+// through the core API at <SwaggerPath>/index.html. It is named after the
+// module API, which is unique among the modules of a control plane.
+const SwaggerPath = "/swagger/" + moduleName
 
 // resolveModuleApi looks up the module API by name. It returns the record
 // when one is registered under that name, and otherwise reports that a fresh
@@ -36,9 +43,14 @@ func resolveModuleApi(tpApiClient *http.Client, tpApiAddr string) (*tp_api.Modul
 }
 
 // upsertModuleController creates the module controller. When the create
-// hits a name conflict, it looks up the existing row by name alone and, if
-// that row points at a different module_api_id, updates it to the current
-// one so the module claims the controller instead of colliding with it.
+// hits a name conflict, the row is reclaimed for the current module through a
+// single Threeport API call. The API server checks that the row's prior owner
+// is gone and rebinds the row in one transaction, so the check cannot go stale
+// before the write. A row still owned by a different, active module is a
+// genuine name collision, not an orphaned row, and the call returns an error
+// rather than silently stealing that module's controller registration.
+// The reclaim endpoint must exist on the core control plane this module
+// registers with; an older control plane answers it with a 404.
 func upsertModuleController(tpApiClient *http.Client, tpApiAddr string, controller *tp_api.ModuleController, moduleApiID *uint) (*tp_api.ModuleController, error) {
 	created, createErr := tp_client.CreateModuleController(tpApiClient, tpApiAddr, controller)
 	if createErr == nil {
@@ -48,27 +60,17 @@ func upsertModuleController(tpApiClient *http.Client, tpApiAddr string, controll
 		return nil, createErr
 	}
 
-	log.Printf("register-module: controller %q create hit conflict; checking which module api owns it", *controller.Name)
-	existing, lookupErr := tp_client.GetModuleControllerByName(tpApiClient, tpApiAddr, *controller.Name)
-	if lookupErr != nil {
-		return nil, fmt.Errorf("failed to look up conflicting controller %q by name: %w", *controller.Name, lookupErr)
+	log.Printf("register-module: controller %q create hit conflict; asking the API server to reclaim it for module api %d", *controller.Name, *moduleApiID)
+	reclaim := *controller
+	reclaim.ModuleApiID = moduleApiID
+	reclaimed, reclaimErr := tp_client.ReclaimModuleController(tpApiClient, tpApiAddr, &reclaim)
+	if reclaimErr != nil {
+		if errors.Is(reclaimErr, tp_client_lib.ErrConflict) {
+			log.Printf("register-module: reclaim of controller %q conflicted: either a different, active module api owns this controller name (a collision that must be resolved before registration can complete) or the controller was changed concurrently (a restart may succeed); server response: %v", *controller.Name, reclaimErr)
+		}
+		return nil, fmt.Errorf("failed to reclaim controller %q for the current module api: %w", *controller.Name, reclaimErr)
 	}
-	if existing.ModuleApiID != nil && *existing.ModuleApiID == *moduleApiID {
-		log.Printf("register-module: controller %q already bound to current module api %d", *controller.Name, *moduleApiID)
-		return existing, nil
-	}
-	priorModuleApi := "none"
-	if existing.ModuleApiID != nil {
-		priorModuleApi = fmt.Sprintf("%d", *existing.ModuleApiID)
-	}
-	log.Printf("register-module: rebinding controller %q from module api %s to %d", *controller.Name, priorModuleApi, *moduleApiID)
-	existing.ModuleApiID = moduleApiID
-	existing.DeploymentName = controller.DeploymentName
-	updated, upErr := tp_client.UpdateModuleController(tpApiClient, tpApiAddr, existing)
-	if upErr != nil {
-		return nil, fmt.Errorf("failed to rebind controller %q to current module api: %w", *controller.Name, upErr)
-	}
-	return updated, nil
+	return reclaimed, nil
 }
 
 // RegisterModule calls the Threeport API to register the module with core Threeport.
@@ -86,6 +88,8 @@ func RegisterModule(
 	if err != nil {
 		return err
 	}
+	imageNamespace := os.Getenv("MODULE_IMAGE_NAMESPACE")
+	imageTag := os.Getenv("MODULE_IMAGE_TAG")
 	if createFresh {
 		// register the module in the Threeport API with the ModuleApi object
 		log.Printf("register-module: no existing module api; creating %q", moduleName)
@@ -94,11 +98,29 @@ func RegisterModule(
 			Endpoint:     tp_util.Ptr(moduleApiEndpoint),
 			Name:         tp_util.Ptr(moduleName),
 		}
+		if imageNamespace != "" {
+			moduleApi.ImageNamespace = tp_util.Ptr(imageNamespace)
+		}
+		if imageTag != "" {
+			moduleApi.ImageTag = tp_util.Ptr(imageTag)
+		}
 		createdModApi, createErr := tp_client.CreateModuleApi(tpApiClient, tpApiAddr, &moduleApi)
 		if createErr != nil {
 			return fmt.Errorf("failed to create module API object in Threeport API: %w", createErr)
 		}
 		existingModApi = createdModApi
+	}
+	if !createFresh && (imageNamespace != "" || imageTag != "") {
+		if imageNamespace != "" {
+			existingModApi.ImageNamespace = tp_util.Ptr(imageNamespace)
+		}
+		if imageTag != "" {
+			existingModApi.ImageTag = tp_util.Ptr(imageTag)
+		}
+		_, updateErr := tp_client.UpdateModuleApi(tpApiClient, tpApiAddr, existingModApi)
+		if updateErr != nil {
+			return fmt.Errorf("failed to record module image coordinates: %w", updateErr)
+		}
 	}
 	///////////////////////////////////////////////////////////////////////////////
 	// registering controllers, objects and routes for Nuxt object group
@@ -277,6 +299,20 @@ func RegisterModule(
 		if customRouteErr != nil && !errors.Is(customRouteErr, tp_client_lib.ErrConflict) {
 			return fmt.Errorf("failed to create module route for custom route %s: %w", customRoute.Path, customRouteErr)
 		}
+	}
+
+	// register the route the core API proxies the module's swagger docs
+	// through - it names no objects, since it serves none
+	docsRoute := tp_api.ModuleApiRoute{
+		ModuleApiID: existingModApi.ID,
+		Path:        tp_util.Ptr(SwaggerPath),
+	}
+	if _, docsRouteErr := tp_client.CreateModuleApiRoute(
+		tpApiClient,
+		tpApiAddr,
+		&docsRoute,
+	); docsRouteErr != nil && !errors.Is(docsRouteErr, tp_client_lib.ErrConflict) {
+		return fmt.Errorf("failed to create module route for swagger docs %s: %w", SwaggerPath, docsRouteErr)
 	}
 
 	return nil
