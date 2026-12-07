@@ -284,6 +284,11 @@ tears the workload down before the row goes away. `NuxtInstanceConfig.Delete`
 waits for that, so removing a defined instance no longer fails on the
 definition still having instances attached.
 
+## Releasing
+
+Pushing a version tag to `main` publishes the images to `ghcr.io/threeport` and
+creates a GitHub release. See [docs/release.md](docs/release.md).
+
 ## Development
 
 ```bash
