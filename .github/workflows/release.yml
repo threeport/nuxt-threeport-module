@@ -1,0 +1,105 @@
+# Release workflow.
+#
+# Pushing a version tag to a commit on main builds the module's container
+# images for linux/amd64 and linux/arm64, pushes them to GHCR as multi-arch
+# images, and then creates a GitHub release for the tag. The release is
+# created last so that a failed image build never leaves a release entry
+# that has no images.
+#
+# The component list is owned by mage (`build:allImages`), so this workflow
+# does not maintain it. At the time of writing that is:
+#   - ghcr.io/threeport/threeport-nuxt-rest-api
+#   - ghcr.io/threeport/threeport-nuxt-database-migrator
+#   - ghcr.io/threeport/threeport-nuxt-nuxt-controller
+#   - ghcr.io/threeport/threeport-nuxt-plugin (runs in the control plane's
+#     module install job when an upgrade installs the module)
+#
+# Cut a release with `make release`. See docs/release.md.
+#
+# Inputs reach `run` steps only through `env`, never by interpolating
+# `${{ }}` into the script, so a value cannot inject shell.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  IMAGE_REPO: ghcr.io/threeport
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      with:
+        # the check below needs the history of main
+        fetch-depth: 0
+
+    # Refuse a tag that is not on main, or that does not match version.txt.
+    # The installer's default image tag comes from version.txt, so a mismatch
+    # would ship an installer that points at a tag that does not exist.
+    - name: Check tag
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+          || { echo "::error::$TAG is not on main"; exit 1; }
+        version="$(tr -d '[:space:]' < internal/version/version.txt)"
+        [[ "$version" == "$TAG" ]] \
+          || { echo "::error::internal/version/version.txt is '$version', not '$TAG'"; exit 1; }
+
+    - name: Set up Go
+      uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      with:
+        go-version-file: go.mod
+        # releases are rare and a cache saved under a tag ref is never reused
+        cache: false
+
+    - name: Install mage
+      run: go install github.com/magefile/mage@v1.17.2
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+
+    - name: Log in to ghcr.io
+      uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    # One call builds every component for both arches and pushes each image
+    # as a multi-arch manifest list.
+    - name: Build and push images
+      env:
+        # OCI image label values. BuildImage reads GIT_TAG and stamps it onto
+        # the release stage via Dockerfile ARG/LABEL.
+        GIT_TAG: ${{ github.ref_name }}
+        # one packaging task per image
+        PARALLEL_IMAGE_BUILD: "4"
+        WF_IMAGE_TAG: ${{ github.ref_name }}
+      run: |
+        export BUILD_CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        export GIT_REVISION="$(git rev-parse HEAD)"
+        mage build:allImages "$IMAGE_REPO" "$WF_IMAGE_TAG" amd64,arm64
+
+    - name: Create GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        flags=(--verify-tag --generate-notes --title "$TAG")
+        if [[ "$TAG" == *-* ]]; then
+          flags+=(--prerelease)
+        fi
+        gh release create "$TAG" "${flags[@]}"
