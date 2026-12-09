@@ -7,9 +7,9 @@ steps follow the push. [`release.yml`](../.github/workflows/release.yml):
    contents of `internal/version/version.txt`. This runs first, before anything
    is pushed. The installer's default image tag comes from `version.txt`, so a
    mismatch would ship an installer that points at a tag that does not exist.
-2. Runs `mage build:allImages`, which builds every component for `linux/amd64`
-   and `linux/arm64` and pushes each as a multi-arch image to
-   `ghcr.io/threeport/<image>:<tag>`:
+2. Builds the images, one architecture per runner. Two jobs, `build-amd64` and
+   `build-arm64`, each run `mage build:allImages` for their architecture and
+   push every component to `ghcr.io/threeport/<image>:<tag>-<arch>`:
    - `threeport-nuxt-rest-api`
    - `threeport-nuxt-database-migrator`
    - `threeport-nuxt-nuxt-controller`
@@ -17,13 +17,27 @@ steps follow the push. [`release.yml`](../.github/workflows/release.yml):
      job when a control plane upgrade installs the module. `tptctl nuxt
      install` does not pull it, but that upgrade fails without it.
 
+   The two architectures are built on separate runners because the module's
+   dependencies include the generated Pulumi cloud SDKs, which need several GB
+   to compile. Compiling both at once exhausts a 16 GB runner's memory. Each job
+   also caps the Go compile workers with `PARALLEL_GO_BUILD`.
+3. Once both builds pass, runs `mage package:allManifests` in the `manifest`
+   job. It stitches each image's two per-architecture tags into a multi-arch
+   manifest list at `ghcr.io/threeport/<image>:<tag>`, which is the tag the
+   installer uses. The `<tag>-amd64` and `<tag>-arm64` tags stay in the
+   registry next to it. They are tags of the same four packages, not new
+   packages.
+
    Each image carries the OCI labels `org.opencontainers.image.version` (the
-   tag), `.revision` (the commit) and `.created`.
-3. Creates a GitHub release for the tag with generated release notes. A tag
+   tag, without the architecture suffix), `.revision` (the commit) and
+   `.created`. `.created` differs by a few minutes between the two
+   architectures, because each build job stamps its own start time.
+4. Creates a GitHub release for the tag with generated release notes. A tag
    containing `-`, such as `v0.1.0-rc.0`, is marked as a prerelease.
 
-The release is created last so that a failed image build never leaves a release
-entry that has no images. No binaries are attached to the release.
+The release is created last, after the manifests, so that a failed image build
+never leaves a release entry that has no images. No binaries are attached to the
+release.
 
 ## Cutting a release
 
@@ -61,7 +75,8 @@ docker buildx imagetools inspect ghcr.io/threeport/threeport-nuxt-rest-api:v0.1.
 ```
 
 Repeat for the other three images. The output lists `linux/amd64` and
-`linux/arm64`.
+`linux/arm64`. It also lists two `unknown/unknown` entries. Those are buildx's
+provenance attestations, not platforms.
 
 ## Failed release CI
 
@@ -84,14 +99,29 @@ If the tag was rejected because it did not match `version.txt`, or was not on
 `main`, no images were pushed and no release was created. Fix that, then delete
 and re-push the tag as above.
 
-If the failure was in the last step, rerunning the failed job from the Actions
-tab is enough. It rebuilds and re-pushes the images under the same tag, then
-creates the release. If a release for the tag already exists, delete it first
-with `gh release delete v0.1.0`.
+If a job failed for a reason that is not the commit, such as a registry error or
+a runner that was lost, use "Re-run failed jobs" on the run in the Actions tab.
+Only the failed jobs and the jobs after them run again:
+
+* if one `build-<arch>` job failed, only that architecture is rebuilt. The
+  other keeps the `<tag>-<arch>` images it already pushed, and `manifest` reads
+  them from the registry. Then `manifest` and `release` run.
+* if `manifest` failed, only it and `release` run. Nothing is rebuilt.
+* if `release` failed, only it runs. Nothing is rebuilt. If a release for the tag
+  already exists, delete it first with `gh release delete v0.1.0`.
+
+If a `build-<arch>` job was killed or lost partway through its build, with a
+message such as "The hosted runner lost communication with the server", suspect
+memory. Peak memory of a build is about 11 GiB of the runner's 16 GB. Lower
+`PARALLEL_GO_BUILD` from `"2"` to `"1"` in
+[`release.yml`](../.github/workflows/release.yml), merge that to `main`, and move
+the tag as above. A re-run of the failed job uses the same commit, so it does
+not pick up the change.
 
 Take care before moving a tag that was released. Pushing the tag again replaces
-the images it names, and anyone who has pulled them keeps the old ones. Cut a
-new version instead once people may have installed it.
+the images it names, the `<tag>-<arch>` tags included, and anyone who has pulled
+them keeps the old ones. Cut a new version instead once people may have
+installed it.
 
 ## One-time GHCR setup
 
