@@ -7,6 +7,8 @@ import (
 	"fmt"
 	cobra "github.com/spf13/cobra"
 	cli "github.com/threeport/threeport/pkg/cli/v0"
+	kube "github.com/threeport/threeport/pkg/kube/v0"
+	tpinstaller "github.com/threeport/threeport/pkg/threeport-installer/v0"
 	"os"
 )
 
@@ -21,6 +23,18 @@ var rootCmd = &cobra.Command{
 }
 
 func Execute() {
+	// A person running the plugin acts on GKE clusters with their own Google
+	// credentials. tptctl starts the plugin as a separate process, so its own
+	// declaration does not reach this one, and a process that does not declare
+	// itself is held to the controllers' policy, which only uses the GCP
+	// provider's stored service account. A genesis control plane's provider has
+	// none, so every command that reaches its GKE cluster fails, starting with
+	// install. The install job a control plane runs from the plugin image is a
+	// control plane component, not a person, so it keeps the controller policy.
+	if os.Getenv(tpinstaller.ModuleInstallJobEnv) == "" {
+		kube.AuthenticateToGkeAsOperator()
+	}
+
 	if err := rootCmd.Execute(); err != nil {
 		cli.Error("", err)
 		os.Exit(1)
