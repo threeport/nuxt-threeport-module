@@ -1,9 +1,9 @@
 package cmd
 
 import (
-	"os"
-	"regexp"
-	"strings"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"testing"
 )
 
@@ -20,31 +20,119 @@ import (
 // announces itself with the ModuleInstallJobEnv environment variable.
 //
 // Threeport does not expose which kind of caller a process declared, so this
-// checks the source of Execute, as tptctl's own test does.
+// checks the structure of Execute in root.go, as tptctl's own test checks its
+// source. Execute must have, as one of its top-level statements and before the
+// statement that runs rootCmd:
+//
+//	if os.Getenv(<pkg>.ModuleInstallJobEnv) == "" {
+//		kube.AuthenticateToGkeAsOperator()
+//	}
+//
+// and no other call to kube.AuthenticateToGkeAsOperator. The condition and the
+// call's place inside it are checked, so inverting the condition, moving the
+// call out of the if, putting it in an else, or adding a second call that is
+// not guarded all fail.
 func TestPluginAuthenticatesToGkeAsAnOperator(t *testing.T) {
-	src, err := os.ReadFile("root.go")
+	file, err := parser.ParseFile(token.NewFileSet(), "root.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	execute := regexp.MustCompile(`func Execute\(\) \{[\s\S]*?\n}`).FindString(string(src))
-	if execute == "" {
+
+	var execute *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "Execute" {
+			execute = fn
+		}
+	}
+	if execute == nil || execute.Body == nil {
 		t.Fatal("Execute not found in root.go")
 	}
 
-	declare := strings.Index(execute, "kube.AuthenticateToGkeAsOperator()")
-	guard := strings.Index(execute, "ModuleInstallJobEnv")
-	run := strings.Index(execute, "rootCmd.Execute()")
-
-	if declare < 0 {
-		t.Fatal("Execute does not call kube.AuthenticateToGkeAsOperator(), so the plugin runs as a controller")
+	// the one place a call may be: inside the guard, which runs for a person
+	// and not for the install job
+	guardAt, runAt := -1, -1
+	for i, stmt := range execute.Body.List {
+		if guardAt < 0 && isOperatorGuard(stmt) {
+			guardAt = i
+		}
+		if runAt < 0 && callsIn(stmt, "rootCmd", "Execute") > 0 {
+			runAt = i
+		}
 	}
-	if run < 0 {
+
+	if got := callsIn(execute.Body, "kube", "AuthenticateToGkeAsOperator"); got == 0 {
+		t.Fatal("Execute does not call kube.AuthenticateToGkeAsOperator(), so the plugin runs as a controller")
+	} else if got > 1 {
+		t.Errorf("Execute calls kube.AuthenticateToGkeAsOperator() %d times, want one, inside the guard", got)
+	}
+	if runAt < 0 {
 		t.Fatal("Execute does not run rootCmd")
 	}
-	if declare > run {
-		t.Error("Execute calls kube.AuthenticateToGkeAsOperator() after running a command, which is too late")
+	if guardAt < 0 {
+		t.Fatal(`Execute does not have a top-level statement of the form
+	if os.Getenv(<pkg>.ModuleInstallJobEnv) == "" {
+		kube.AuthenticateToGkeAsOperator()
 	}
-	if guard < 0 || guard > declare {
-		t.Error("Execute does not check ModuleInstallJobEnv before declaring an operator, so the in-cluster install job would be declared a person")
+so it either does not declare an operator, or declares one for the in-cluster install job too`)
 	}
+	if guardAt > runAt {
+		t.Error("Execute declares an operator after running a command, which is too late")
+	}
+}
+
+// isOperatorGuard reports whether a statement is
+//
+//	if os.Getenv(<pkg>.ModuleInstallJobEnv) == "" {
+//		kube.AuthenticateToGkeAsOperator()
+//	}
+//
+// with no init statement and no else branch, and a body that calls
+// AuthenticateToGkeAsOperator.
+func isOperatorGuard(stmt ast.Stmt) bool {
+	ifStmt, ok := stmt.(*ast.IfStmt)
+	if !ok || ifStmt.Init != nil || ifStmt.Else != nil {
+		return false
+	}
+
+	// os.Getenv(<pkg>.ModuleInstallJobEnv) == ""
+	cond, ok := ifStmt.Cond.(*ast.BinaryExpr)
+	if !ok || cond.Op != token.EQL {
+		return false
+	}
+	empty, ok := cond.Y.(*ast.BasicLit)
+	if !ok || empty.Kind != token.STRING || empty.Value != `""` {
+		return false
+	}
+	getenv, ok := cond.X.(*ast.CallExpr)
+	if !ok || !isSelector(getenv.Fun, "os", "Getenv") || len(getenv.Args) != 1 {
+		return false
+	}
+	env, ok := getenv.Args[0].(*ast.SelectorExpr)
+	if !ok || env.Sel.Name != "ModuleInstallJobEnv" {
+		return false
+	}
+
+	return callsIn(ifStmt.Body, "kube", "AuthenticateToGkeAsOperator") == 1
+}
+
+// callsIn counts the calls to <pkg>.<name> anywhere inside a node.
+func callsIn(node ast.Node, pkg, name string) int {
+	count := 0
+	ast.Inspect(node, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && isSelector(call.Fun, pkg, name) {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+// isSelector reports whether an expression is <pkg>.<name>.
+func isSelector(expr ast.Expr, pkg, name string) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	ident, ok := sel.X.(*ast.Ident)
+	return ok && ident.Name == pkg
 }
