@@ -309,6 +309,29 @@ default `threeport-control-plane` namespace. There is no
 `--control-plane-namespace` flag: make the target control plane current before
 installing.
 
+**Installing on a child control plane.** Point `tptctl` at the parent control
+plane and name the child with `--control-plane-name`:
+
+```bash
+tptctl nuxt install --control-plane-name <child-name>
+```
+
+The command records the install on the child through the parent and returns
+with "module install started"; the child's control plane runs the install
+itself. Without `--control-plane-name` the module installs directly on the
+control plane `tptctl` is pointed at, as above.
+
+`--module-namespace` installs the module into a namespace other than the
+default `threeport-nuxt`. The control plane's install job passes it when a
+module isn't in its default namespace, so the plugin must accept it.
+
+`cmd/nuxt/cmd/install.go` is scaffolding that `threeport-sdk gen` writes once
+and never updates. After bumping the SDK pin, delete it and regenerate to pick
+up changes to the install command. This is interim: once
+[threeport/threeport#891](https://github.com/threeport/threeport/issues/891)
+lands the command becomes boilerplate and the scaffold goes away
+([#12](https://github.com/threeport/nuxt-threeport-module/issues/12)).
+
 **Adding a field to an existing API object needs a hand-written migration.**
 `threeport-sdk gen` only regenerates `cmd/database-migrator/migrations/000001_init.go`
 if it doesn't already exist, and that migration's `createMissingTables` skips

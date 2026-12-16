@@ -202,29 +202,6 @@ func NuxtDefinitionReconciler(r *controller.Reconciler) {
 						operationErr,
 						&log,
 					)
-					// stop requeueing once the operation has been failing for longer than the retry bound
-					if r.RecordFailure(nuxtDefinition, string(notif.Operation)) {
-						giveUpMsg := event.GiveUpNote(
-							"failed to reconcile created nuxt definition object",
-							controller.DefaultMaxReconcileDuration,
-							operationErr,
-						)
-						log.Error(operationErr, giveUpMsg)
-						if recordErr := r.EventsRecorder.RecordEvent(
-							&tpapi_v0.Event{
-								Note:   util.Ptr(giveUpMsg),
-								Reason: util.Ptr(event.ReasonCreateFailed),
-								Type:   util.Ptr(event.TypeWarning),
-							},
-							nuxtDefinition.GetId(),
-							nuxtDefinition.GetFullyQualifiedType(),
-						); recordErr != nil {
-							log.Error(recordErr, "failed to record give-up event")
-						}
-						r.ClearFailure(nuxtDefinition, string(notif.Operation))
-						r.ReleaseLock(nuxtDefinition, lockReleased, msg, true)
-						continue
-					}
 					r.UnlockAndRequeue(
 						nuxtDefinition,
 						requeueDelay,
@@ -233,8 +210,7 @@ func NuxtDefinitionReconciler(r *controller.Reconciler) {
 					)
 					continue
 				}
-				r.ClearFailure(nuxtDefinition, string(notif.Operation))
-				if customRequeueDelay != 0 {
+				if customRequeueDelay != controller.Done {
 					log.Info("create requeued for future reconciliation")
 					r.UnlockAndRequeue(
 						nuxtDefinition,
@@ -291,29 +267,6 @@ func NuxtDefinitionReconciler(r *controller.Reconciler) {
 						operationErr,
 						&log,
 					)
-					// stop requeueing once the operation has been failing for longer than the retry bound
-					if r.RecordFailure(nuxtDefinition, string(notif.Operation)) {
-						giveUpMsg := event.GiveUpNote(
-							"failed to reconcile updated nuxt definition object",
-							controller.DefaultMaxReconcileDuration,
-							operationErr,
-						)
-						log.Error(operationErr, giveUpMsg)
-						if recordErr := r.EventsRecorder.RecordEvent(
-							&tpapi_v0.Event{
-								Note:   util.Ptr(giveUpMsg),
-								Reason: util.Ptr(event.ReasonUpdateFailed),
-								Type:   util.Ptr(event.TypeWarning),
-							},
-							nuxtDefinition.GetId(),
-							nuxtDefinition.GetFullyQualifiedType(),
-						); recordErr != nil {
-							log.Error(recordErr, "failed to record give-up event")
-						}
-						r.ClearFailure(nuxtDefinition, string(notif.Operation))
-						r.ReleaseLock(nuxtDefinition, lockReleased, msg, true)
-						continue
-					}
 					r.UnlockAndRequeue(
 						nuxtDefinition,
 						requeueDelay,
@@ -322,8 +275,7 @@ func NuxtDefinitionReconciler(r *controller.Reconciler) {
 					)
 					continue
 				}
-				r.ClearFailure(nuxtDefinition, string(notif.Operation))
-				if customRequeueDelay != 0 {
+				if customRequeueDelay != controller.Done {
 					log.Info("update requeued for future reconciliation")
 					r.UnlockAndRequeue(
 						nuxtDefinition,
@@ -393,29 +345,6 @@ func NuxtDefinitionReconciler(r *controller.Reconciler) {
 						operationErr,
 						&log,
 					)
-					// stop requeueing once the operation has been failing for longer than the retry bound
-					if r.RecordFailure(nuxtDefinition, string(notif.Operation)) {
-						giveUpMsg := event.GiveUpNote(
-							"failed to reconcile deleted nuxt definition object",
-							controller.DefaultMaxReconcileDuration,
-							operationErr,
-						)
-						log.Error(operationErr, giveUpMsg)
-						if recordErr := r.EventsRecorder.RecordEvent(
-							&tpapi_v0.Event{
-								Note:   util.Ptr(giveUpMsg),
-								Reason: util.Ptr(event.ReasonDeleteFailed),
-								Type:   util.Ptr(event.TypeWarning),
-							},
-							nuxtDefinition.GetId(),
-							nuxtDefinition.GetFullyQualifiedType(),
-						); recordErr != nil {
-							log.Error(recordErr, "failed to record give-up event")
-						}
-						r.ClearFailure(nuxtDefinition, string(notif.Operation))
-						r.ReleaseLock(nuxtDefinition, lockReleased, msg, true)
-						continue
-					}
 					r.UnlockAndRequeue(
 						nuxtDefinition,
 						requeueDelay,
@@ -424,8 +353,7 @@ func NuxtDefinitionReconciler(r *controller.Reconciler) {
 					)
 					continue
 				}
-				r.ClearFailure(nuxtDefinition, string(notif.Operation))
-				if customRequeueDelay != 0 {
+				if customRequeueDelay != controller.Done {
 					log.Info("delete requeued for future reconciliation")
 					r.UnlockAndRequeue(
 						nuxtDefinition,
