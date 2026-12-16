@@ -321,6 +321,12 @@ with "module install started"; the child's control plane runs the install
 itself. Without `--control-plane-name` the module installs directly on the
 control plane `tptctl` is pointed at, as above.
 
+`--image-pull-secret-file` can't be combined with `--control-plane-name`: the
+child's install job doesn't receive the credentials file, so the command
+rejects the combination instead of starting an install that can't pull images.
+Install on a child from a private registry by pointing `tptctl` at the child
+directly.
+
 `--module-namespace` installs the module into a namespace other than the
 default `threeport-nuxt`. The control plane's install job passes it when a
 module isn't in its default namespace, so the plugin must accept it.

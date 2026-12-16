@@ -29,6 +29,17 @@ var installCmd = &cobra.Command{
 	Long:    "Install the Nuxt module to an existing Threeport control plane",
 	PreRun:  CommandPreRunFunc,
 	Run: func(cmd *cobra.Command, args []string) {
+		// a child install is recorded on the parent and run by the child's
+		// install job, which never receives the pull secret file, so refuse
+		// the combination rather than report a start that cannot pull images
+		if installControlPlaneName != "" && imagePullSecretFile != "" {
+			cli.Error(
+				"--image-pull-secret-file cannot be used with --control-plane-name",
+				fmt.Errorf("child control plane installs do not carry registry credentials"),
+			)
+			os.Exit(1)
+		}
+
 		apiClient, _, apiEndpoint, requestedControlPlane := tptctl_cmd.GetClientContext(cmd)
 
 		// get Kubernetes runtime instance for control plane
